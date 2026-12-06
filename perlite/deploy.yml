@@ -1,0 +1,70 @@
+# Автодеплой perlite-site на VPS Hostinger.
+# Положить в репозиторий perlite-site как .github/workflows/deploy.yml (после первого импорта с сервера).
+name: Deploy to VPS
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch: {}
+
+concurrency:
+  group: deploy-prod
+  cancel-in-progress: false
+
+jobs:
+  deploy:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    env:
+      HOST: ${{ secrets.DEPLOY_HOST }}
+      USER: ${{ secrets.DEPLOY_USER }}
+      DEST: ${{ secrets.DEPLOY_PATH }}
+    steps:
+      - name: Check secrets
+        run: |
+          for v in HOST USER DEST; do
+            [ -n "${!v}" ] || { echo "::error::Secret for $v is missing"; exit 1; }
+          done
+          case "$DEST" in /*/) ;; *) echo "::error::DEPLOY_PATH must be absolute and end with /"; exit 1;; esac
+          [ "$DEST" != "/" ] || { echo "::error::DEPLOY_PATH cannot be /"; exit 1; }
+
+      - uses: actions/checkout@v4
+
+      - name: SSH setup
+        run: |
+          install -m 700 -d ~/.ssh
+          printf '%s\n' "${{ secrets.DEPLOY_SSH_KEY }}" > ~/.ssh/id_ed25519
+          chmod 600 ~/.ssh/id_ed25519
+          printf '%s\n' "${{ secrets.DEPLOY_KNOWN_HOSTS }}" > ~/.ssh/known_hosts
+
+      - name: Backup current version (keeps last 10)
+        run: |
+          ssh "$USER@$HOST" "set -e; mkdir -p ~/backups/perlite; \
+            tar -czf ~/backups/perlite/site-\$(date +%Y%m%d-%H%M%S)-${GITHUB_SHA::7}.tgz \
+              --exclude=.git -C '$DEST' . ; \
+            ls -1t ~/backups/perlite/site-*.tgz | tail -n +11 | xargs -r rm --"
+
+      - name: Rsync to server
+        run: |
+          for i in 1 2 3; do
+            rsync -az --delete --delay-updates --itemize-changes \
+              --filter=':- .gitignore' \
+              --exclude '.git/' --exclude '.github/' \
+              ./ "$USER@$HOST:$DEST" && exit 0
+            echo "Retry $i"; sleep $((i*10))
+          done
+          exit 1
+
+      - name: Smoke test
+        run: |
+          for url in https://perlite.skalaconsult.com/ https://perlite.skalaconsult.com/web; do
+            code=$(curl -s -o /dev/null -w '%{http_code}' --max-time 20 "$url")
+            echo "$url -> HTTP $code"
+            [ "$code" = "200" ] || { echo "::error::$url returned $code"; exit 1; }
+          done
+
+      - name: Rollback hint on failure
+        if: failure()
+        run: |
+          echo "Откат: ssh $USER@HOST 'ls -1t ~/backups/perlite | head' и распаковать нужный архив в DEPLOY_PATH,"
+          echo "или git revert последнего коммита в main (запустит новый деплой)."
